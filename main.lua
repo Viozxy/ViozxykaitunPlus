@@ -1,4 +1,4 @@
--- Viozxykaitun : AA AOT Infinite
+-- Viozxykaitun : AA AOT Infinite (FULL)
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
 local Http = game:GetService("HttpService")
@@ -10,6 +10,7 @@ if getgenv().VIOZXY_MAIN then return end
 getgenv().VIOZXY_MAIN = true
 
 local LEVEL, DIFF, LEAVE_WAVE, LOBBY_ID = "aot_infinite", "Hard", 6, 8304191830
+local IMG = "https://raw.githubusercontent.com/Viozxy/ViozxykaitunPlus/main/"
 
 local function call(name, ...)
     local e = RS:FindFirstChild("endpoints")
@@ -40,6 +41,11 @@ local function gems()
     local s = LP:FindFirstChild("_stats")
     local g = s and s:FindFirstChild("gem_amount")
     return g and g.Value
+end
+local function comma(n)
+    if not n then return "?" end
+    local s = tostring(math.floor(n))
+    return (s:reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^(-?),", "%1"))
 end
 
 local function equipped()
@@ -121,10 +127,7 @@ do
     task.spawn(function()
         while screen.Parent do
             local g = gems()
-            if g then
-                local s = tostring(math.floor(g))
-                amount.Text = (s:reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", ""))
-            end
+            if g then amount.Text = comma(g) end
             task.wait(1)
         end
     end)
@@ -179,33 +182,88 @@ task.spawn(function()
     local req = request or http_request
     if not URL or URL == "" or not req then return end
     local FILE = "viozxy_hook_" .. LP.UserId .. ".json"
+    local TOTAL = "viozxy_total_" .. LP.UserId .. ".json"
+
+    local function load(path)
+        local ok, data = pcall(function() return Http:JSONDecode(readfile(path)) end)
+        return ok and type(data) == "table" and data or {}
+    end
+    local function store(path, data)
+        pcall(function() writefile(path, Http:JSONEncode(data)) end)
+    end
+    local function stats()
+        local out = {}
+        local s = LP:FindFirstChild("_stats")
+        for _, v in ipairs(s and s:GetChildren() or {}) do
+            if v:IsA("ValueBase") and type(v.Value) == "number" then out[v.Name] = v.Value end
+        end
+        return out
+    end
+    local function field(name, value)
+        return { name = name, value = "**" .. value .. "**", inline = true }
+    end
 
     task.wait(5)
     local t0 = os.clock()
     while not gems() and os.clock() - t0 < 30 do task.wait(1) end
 
     if inLobby() then
-        local ok, run = pcall(function() return Http:JSONDecode(readfile(FILE)) end)
-        if not ok or type(run) ~= "table" or not run.start then return end
+        local run = load(FILE)
+        if not run.start then return end
         task.wait(2)
         local now = gems()
+        local gain = now and run.gems and now - run.gems
         local sec = (run.finish or os.time()) - run.start
+
+        local total = load(TOTAL)
+        if not total.since or os.time() - (total.last or 0) > 900 then
+            total = { since = run.start, rounds = 0, gems = 0 }
+        end
+        total.rounds = total.rounds + 1
+        total.gems = total.gems + (gain or 0)
+        total.last = os.time()
+        store(TOTAL, total)
+        local perHour = total.gems * 3600 / math.max(os.time() - total.since, 1)
+
+        local items = {}
+        local old = run.stats or {}
+        for name, value in pairs(stats()) do
+            local diff = value - (old[name] or value)
+            if diff > 0 and name ~= "gem_amount" then
+                local label = name == "gold_amount" and "🪙 ทอง" or name
+                table.insert(items, label .. "  +" .. comma(diff))
+            end
+        end
+
         pcall(req, { Url = URL, Method = "POST",
             Headers = { ["Content-Type"] = "application/json" },
-            Body = Http:JSONEncode({ embeds = { {
-                title = "Viozxykaitun | จบรอบ",
-                description = string.format("เวลา %d:%02d นาที\nเพชรที่ได้ %s\nเพชรรวม %s\nเวฟ %s",
-                    math.floor(sec / 60), sec % 60,
-                    tostring(now and run.gems and now - run.gems), tostring(now), tostring(run.wave)),
+            Body = Http:JSONEncode({ username = "Viozxykaitun", embeds = { {
+                title = "⚔️ Viozxykaitun | จบรอบแล้ว!",
+                description = "👤 ||" .. LP.Name .. "||  •  🗺️ ไททัน Infinite",
+                color = 11106559,
+                fields = {
+                    field("💎 เพชรรอบนี้", "+" .. comma(gain)),
+                    field("🏦 เพชรทั้งหมด", comma(now)),
+                    field("🌊 เวฟ", tostring(run.wave or "?")),
+                    field("⏱️ เวลา", string.format("%d:%02d", math.floor(sec / 60), sec % 60)),
+                    field("🔁 รอบที่", comma(total.rounds)),
+                    field("📈 เพชรต่อชั่วโมง", "~" .. comma(perHour)),
+                    { name = "🎁 ของอื่นที่ได้เพิ่ม",
+                      value = #items > 0 and table.concat(items, "\n"):sub(1, 1000) or "-" },
+                },
+                thumbnail = { url = IMG .. "logo.png" },
+                image = { url = IMG .. "banner.gif" },
+                footer = { text = "Viozxykaitun • สะสม " .. comma(total.gems) .. " เพชร" },
+                timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ"),
             } } }) })
-        pcall(writefile, FILE, "{}")
+        store(FILE, {})
     else
-        local run = { start = os.time(), gems = gems(), wave = 0 }
-        pcall(function() writefile(FILE, Http:JSONEncode(run)) end)
+        local run = { start = os.time(), gems = gems(), stats = stats(), wave = 0 }
+        store(FILE, run)
         while true do
             if wave() ~= run.wave then
                 run.wave, run.finish = wave(), os.time()
-                pcall(function() writefile(FILE, Http:JSONEncode(run)) end)
+                store(FILE, run)
             end
             task.wait(0.5)
         end
