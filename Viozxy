@@ -6,8 +6,8 @@ local TP = game:GetService("TeleportService")
 local RunService = game:GetService("RunService")
 if not game:IsLoaded() then game.Loaded:Wait() end
 local LP = Players.LocalPlayer
-if getgenv().AA_V2 then endetgenv().AA_V2 = true
-
+if getgenv().AA_V2 then return end
+getgenv().AA_V2 = true
 local LEVEL, DIFF, LEAVE_WAVE, LOBBY_ID = "aot_infinite", "Hard", 6, 8304191830
 
 local FILE = "aa_afk_" .. LP.UserId .. ".json"
