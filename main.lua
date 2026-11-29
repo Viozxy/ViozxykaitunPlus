@@ -287,3 +287,41 @@ task.spawn(function()
         end
     end
 end)
+---------------- Webhook (ทำงานเมื่อใส่ลิงก์เท่านั้น) ----------------
+local Http = game:GetService("HttpService")
+local URL = getgenv().WEBHOOK
+local req = request or http_request
+if not URL or URL == "" or not req then return end
+
+local FILE = "viozxy_hook_" .. LP.UserId .. ".json"
+
+task.wait(5)
+local t0 = os.clock()
+while not gems() and os.clock() - t0 < 30 do task.wait(1) end
+
+if inLobby() then
+    local ok, run = pcall(function() return Http:JSONDecode(readfile(FILE)) end)
+    if not ok or type(run) ~= "table" or not run.start then return end
+    task.wait(2)
+    local now = gems()
+    local sec = (run.finish or os.time()) - run.start
+    pcall(req, { Url = URL, Method = "POST",
+        Headers = { ["Content-Type"] = "application/json" },
+        Body = Http:JSONEncode({ embeds = { {
+            title = "Viozxykaitun | จบรอบ",
+            description = string.format("เวลา %d:%02d นาที\nเพชรที่ได้ %s\nเพชรรวม %s\nเวฟ %s",
+                math.floor(sec / 60), sec % 60,
+                tostring(now and run.gems and now - run.gems), tostring(now), tostring(run.wave)),
+        } } }) })
+    pcall(writefile, FILE, "{}")
+else
+    local run = { start = os.time(), gems = gems(), wave = 0 }
+    pcall(function() writefile(FILE, Http:JSONEncode(run)) end)
+    while true do
+        if wave() ~= run.wave then
+            run.wave, run.finish = wave(), os.time()
+            pcall(function() writefile(FILE, Http:JSONEncode(run)) end)
+        end
+        task.wait(0.5)
+    end
+end
