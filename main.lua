@@ -37,7 +37,7 @@ local function writeJson(path, data)
 end
 
 local cfg = { join = true, start = true, place = true, upgrade = true, leave = true,
-    replay = false, dark = true, farm = {}, max = {}, webhook = "" }
+    replay = false, dark = true, antiafk = true, farm = {}, max = {}, webhook = "" }  -- แก้บรรทัดนี้
 for k, v in pairs(readJson(CFG_FILE)) do cfg[k] = v end
 local function saveCfg() writeJson(CFG_FILE, cfg) end
 local function maxFor(slot)
@@ -518,7 +518,7 @@ task.spawn(function()
         ---------------- หน้าตั้งค่า ----------------
     local toggles = { { "join", "เข้าด่าน" }, { "start", "Auto Start" },
         { "place", "วางตัว" }, { "upgrade", "อัปเกรด" }, { "leave", "ออกเวฟ 6" },
-        { "replay", "Auto Replay" }, { "dark", "จอมืด" } }
+                { "replay", "Auto Replay" }, { "dark", "จอมืด" }, { "antiafk", "Anti-AFK" } }
     local apply
     for i, t in ipairs(toggles) do
         local key, caption = t[1], t[2]
@@ -958,3 +958,15 @@ task.spawn(function()
         task.wait(5)
     end
 end)
+---------------- Anti-AFK ----------------
+do
+    local VirtualUser = game:GetService("VirtualUser")
+    LP.Idled:Connect(function()
+        if not cfg.antiafk then return end
+        local ok, err = pcall(function()
+            VirtualUser:CaptureController()
+            VirtualUser:ClickButton2(Vector2.new())
+        end)
+        if not ok then warn("[Viozxy] Anti-AFK: " .. tostring(err)) end
+    end)
+end
