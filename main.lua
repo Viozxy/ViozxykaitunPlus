@@ -1,17 +1,75 @@
--- Viozxykaitun : AA AOT Infinite (FULL)
+-- Viozxykaitun : AA AOT Infinite v4
+if not game:IsLoaded() then game.Loaded:Wait() end
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
 local Http = game:GetService("HttpService")
 local TP = game:GetService("TeleportService")
 local RunService = game:GetService("RunService")
-if not game:IsLoaded() then game.Loaded:Wait() end
+local TweenService = game:GetService("TweenService")
 local LP = Players.LocalPlayer
 if getgenv().VIOZXY_MAIN then return end
 getgenv().VIOZXY_MAIN = true
 
 local LEVEL, DIFF, LEAVE_WAVE, LOBBY_ID = "aot_infinite", "Hard", 6, 8304191830
+local PATH_PERCENT, FPS = 0.15, 30
+local FARM_PERCENT = 0.5      -- ตัวเงิน: ถอยจากฐานเราตามทาง 50%
+local REJOIN_AFTER = 300      -- อยู่ในด่านครบกี่วินาทีให้รีจอย
+local BRAND = "Viozxykaitun"
 local IMG = "https://raw.githubusercontent.com/Viozxy/ViozxykaitunPlus/main/"
 
+---------------- จำกัด 30 FPS ----------------
+task.spawn(function()
+    if not setfpscap then return warn("[Viozxy] ตัวรันไม่มี setfpscap") end
+    while true do setfpscap(FPS); task.wait(5) end
+end)
+
+---------------- ตั้งค่า (จำไว้ในเครื่อง) ----------------
+local MAX_PER_SLOT = 3
+local CFG_FILE = "viozxy_cfg_" .. LP.UserId .. ".json"
+local SES_FILE = "viozxy_session_" .. LP.UserId .. ".json"
+
+local function readJson(path)
+    local ok, data = pcall(function() return Http:JSONDecode(readfile(path)) end)
+    return ok and type(data) == "table" and data or {}
+end
+local function writeJson(path, data)
+    pcall(function() writefile(path, Http:JSONEncode(data)) end)
+end
+
+local cfg = { join = true, start = true, place = true, upgrade = true, leave = true,
+    replay = false, dark = true, farm = {}, max = {}, webhook = "" }
+for k, v in pairs(readJson(CFG_FILE)) do cfg[k] = v end
+local function saveCfg() writeJson(CFG_FILE, cfg) end
+local function maxFor(slot)
+    return cfg.max[tostring(slot)] or MAX_PER_SLOT
+end
+
+local session = readJson(SES_FILE)
+if not session.since or os.time() - (session.last or 0) > 900 then
+    session = { since = os.time(), rounds = 0 }
+end
+local status = "กำลังเริ่ม..."
+local slotUnits = {} -- โมเดลยูนิต -> เลขช่อง
+
+---------------- ส่ง Webhook ----------------
+local function hookUrl()
+    local u = cfg.webhook
+    if not u or u == "" then u = getgenv().WEBHOOK end
+    if u and u ~= "" then return u end
+end
+
+local function post(payload)
+    local url = hookUrl()
+    local req = request or http_request
+    if not url or not req then return false end
+    local ok, res = pcall(req, { Url = url, Method = "POST",
+        Headers = { ["Content-Type"] = "application/json" },
+        Body = Http:JSONEncode(payload) })
+    local code = ok and res and res.StatusCode
+    return code ~= nil and code >= 200 and code < 300
+end
+
+---------------- ข้อมูลเกม ----------------
 local function call(name, ...)
     local e = RS:FindFirstChild("endpoints")
     local f = e and e:FindFirstChild("client_to_server")
@@ -56,149 +114,702 @@ local function equipped()
             local id, slot = rawget(v, "uuid"), rawget(v, "equipped_slot")
             if id and slot and rawget(v, "xp") and not seen[id] then
                 seen[id] = true
-                table.insert(out, id)
+                table.insert(out, { id = id, slot = tonumber(slot) })
+            end
+        end
+    end
+    table.sort(out, function(a, b) return (a.slot or 99) < (b.slot or 99) end)
+    for i, u in ipairs(out) do u.slot = u.slot or i end
+    return out
+end
+
+local function units(mine)
+    local out = {}
+    local folder = workspace:FindFirstChild("_UNITS")
+    for _, u in ipairs(folder and folder:GetChildren() or {}) do
+        local s = u:FindFirstChild("_stats")
+        local p = s and s:FindFirstChild("player")
+        if p and ((mine and p.Value == LP) or (not mine and p.Value == nil)) then
+            table.insert(out, u)
+        end
+    end
+    return out
+end
+
+local function statValue(model, name)
+    local s = model:FindFirstChild("_stats")
+    local v = s and s:FindFirstChild(name)
+    return v and v.Value
+end
+
+---------------- ระบบวางตัวตามเส้นทาง ----------------
+local function order(part)
+    local n = part.Name:lower()
+    if n == "spawn" then return 0 end
+    if n == "final" then return math.huge end
+    return tonumber(n) or 1e6
+end
+
+local function getLanes()
+    local out = {}
+    local bases = workspace:FindFirstChild("_BASES")
+    local pve = bases and bases:FindFirstChild("pve")
+    local root = pve and pve:FindFirstChild("LANES")
+    if not root then return out end
+    local groups = root:GetChildren()
+    table.insert(groups, root)
+    for _, g in ipairs(groups) do
+        local parts = {}
+        for _, p in ipairs(g:GetChildren()) do
+            if p:IsA("BasePart") then table.insert(parts, p) end
+        end
+        if #parts >= 2 then
+            table.sort(parts, function(a, b) return order(a) < order(b) end)
+            local pts = {}
+            for _, p in ipairs(parts) do table.insert(pts, p.Position) end
+            table.insert(out, pts)
+        end
+    end
+    return out
+end
+
+local function orient(lanes, enemyPos)
+    for _, pts in ipairs(lanes) do
+        if (pts[#pts] - enemyPos).Magnitude < (pts[1] - enemyPos).Magnitude then
+            for i = 1, #pts // 2 do
+                pts[i], pts[#pts - i + 1] = pts[#pts - i + 1], pts[i]
+            end
+        end
+    end
+end
+
+local function pointAt(pts, frac)
+    local total = 0
+    for i = 2, #pts do total += (pts[i] - pts[i - 1]).Magnitude end
+    local left = total * frac
+    for i = 2, #pts do
+        local seg = pts[i] - pts[i - 1]
+        if seg.Magnitude > 0 then
+            if left <= seg.Magnitude then
+                return pts[i - 1] + seg.Unit * left, seg.Unit
+            end
+            left -= seg.Magnitude
+        end
+    end
+end
+
+local function sideSpots(lanes, base, offsets, sides)
+    local out = {}
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local ignore = {}
+    for _, x in ipairs({ LP.Character, workspace:FindFirstChild("_UNITS"),
+        workspace:FindFirstChild("_BASES") }) do
+        table.insert(ignore, x)
+    end
+    params.FilterDescendantsInstances = ignore
+    for _, d in ipairs(offsets) do
+        for _, side in ipairs(sides) do
+            for _, pts in ipairs(lanes) do
+                local pos, dir = pointAt(pts, base + d)
+                local right = dir and dir:Cross(Vector3.yAxis)
+                if right and right.Magnitude > 0 then
+                    local from = pos + right.Unit * side + Vector3.new(0, 10, 0)
+                    local hit = workspace:Raycast(from, Vector3.new(0, -60, 0), params)
+                    if hit then table.insert(out, hit.Position) end
+                end
             end
         end
     end
     return out
 end
 
-local function spots()
-    local out = {}
-    local bases = workspace:FindFirstChild("_BASES")
-    local pve = bases and bases:FindFirstChild("pve")
-    local lanes = pve and pve:FindFirstChild("LANES")
-    local points = {}
-    if lanes then
-        for _, p in ipairs(lanes:GetDescendants()) do
-            if p:IsA("BasePart") then table.insert(points, p.Position) end
-        end
-    end
-    if #points == 0 then
-        local hrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
-        if hrp then points = { hrp.Position } end
-    end
-    local params = RaycastParams.new()
-    params.FilterType = Enum.RaycastFilterType.Exclude
-    params.FilterDescendantsInstances = { LP.Character, workspace:FindFirstChild("_UNITS"), lanes }
-    for _, off in ipairs({ Vector3.new(4, 0, 0), Vector3.new(-4, 0, 0),
-        Vector3.new(0, 0, 4), Vector3.new(0, 0, -4) }) do
-        for _, p in ipairs(points) do
-            local hit = workspace:Raycast(p + off + Vector3.new(0, 10, 0), Vector3.new(0, -60, 0), params)
-            if hit then table.insert(out, hit.Position) end
-        end
-    end
-    return out
+local function buildSpots(lanes)
+    return sideSpots(lanes, PATH_PERCENT,
+        { 0, 0.02, -0.02, 0.04, -0.04, 0.07 }, { 4, -4, 7, -7 })
 end
 
----------------- จอมืดแสดงเพชร ----------------
-do
-    local screen = Instance.new("ScreenGui")
-    screen.ResetOnSpawn = false
-    screen.IgnoreGuiInset = true
-    screen.DisplayOrder = 999
-    screen.Parent = (gethui and gethui()) or game:GetService("CoreGui")
+local function buildFarmSpots(lanes)
+    return sideSpots(lanes, 1 - FARM_PERCENT,
+        { 0, 0.03, -0.03, 0.06, -0.06, 0.1, -0.1 }, { 5, -5, 9, -9 })
+end
+---------------- UI ----------------
+task.spawn(function()
+    local rgb = Color3.fromRGB
+    local purple, cyan, gray = rgb(170, 120, 255), rgb(80, 220, 255), rgb(145, 145, 170)
+    local white, dark = Color3.new(1, 1, 1), rgb(25, 15, 45)
+    local panelColor, cardColor, offColor = rgb(14, 13, 24), rgb(24, 22, 40), rgb(45, 43, 62)
+    local onColor = rgb(95, 65, 190)
 
-    local bg = Instance.new("Frame")
-    bg.Size = UDim2.fromScale(1, 1)
-    bg.BackgroundColor3 = Color3.fromRGB(8, 8, 12)
-    bg.BorderSizePixel = 0
-    bg.Parent = screen
-
-    local function label(text, offset, height, size, color)
-        local l = Instance.new("TextLabel")
-        l.AnchorPoint = Vector2.new(0.5, 0.5)
-        l.Position = UDim2.new(0.5, 0, 0.5, offset)
-        l.Size = UDim2.new(1, 0, 0, height)
-        l.BackgroundTransparency = 1
-        l.Font = Enum.Font.GothamBold
-        l.TextSize = size
-        l.TextColor3 = color
-        l.Text = text
-        l.Parent = bg
-        return l
+    local function make(class, parent, props)
+        local o = Instance.new(class)
+        for k, v in pairs(props) do o[k] = v end
+        o.Parent = parent
+        return o
+    end
+    local function round(o, px)
+        make("UICorner", o, { CornerRadius = UDim.new(0, px) })
+        return o
+    end
+    local function frame(parent, x, y, w, h, color, px)
+        return round(make("Frame", parent, { Position = UDim2.fromOffset(x, y),
+            Size = UDim2.fromOffset(w, h), BackgroundColor3 = color,
+            BorderSizePixel = 0 }), px or 10)
+    end
+    local function text(parent, x, y, w, h, size, color, value)
+        return make("TextLabel", parent, { Position = UDim2.fromOffset(x, y),
+            Size = UDim2.fromOffset(w, h), BackgroundTransparency = 1,
+            Font = Enum.Font.GothamBold, TextSize = size, TextColor3 = color,
+            TextTruncate = Enum.TextTruncate.AtEnd, Text = value })
+    end
+    local function button(parent, x, y, w, h, caption)
+        return round(make("TextButton", parent, { Position = UDim2.fromOffset(x, y),
+            Size = UDim2.fromOffset(w, h), Font = Enum.Font.GothamBold, TextSize = 12,
+            TextColor3 = white, BorderSizePixel = 0, Text = caption,
+            BackgroundColor3 = offColor }), 8)
     end
 
-    label("Viozxykaitun", -70, 50, 40, Color3.fromRGB(170, 120, 255))
-    local amount = label("...", 0, 70, 56, Color3.new(1, 1, 1))
-    label("เพชรปัจจุบัน", 55, 30, 20, Color3.fromRGB(160, 160, 170))
-    pcall(function() RunService:Set3dRenderingEnabled(false) end)
+    local gui = make("ScreenGui", (gethui and gethui()) or game:GetService("CoreGui"), {
+        ResetOnSpawn = false, IgnoreGuiInset = true, DisplayOrder = 999,
+        ZIndexBehavior = Enum.ZIndexBehavior.Sibling })
 
-    task.spawn(function()
-        while screen.Parent do
-            local g = gems()
-            if g then amount.Text = comma(g) end
-            task.wait(1)
+    -- โลโก้ของเรา: โหลดจาก GitHub ถ้าไม่ได้จะใช้ตัวอักษรแทน
+    local logo
+    pcall(function()
+        local file = "viozxy_logo.png"
+        if not (isfile and isfile(file)) then
+            writefile(file, game:HttpGet(IMG .. "logo.png"))
         end
+        logo = getcustomasset(file)
     end)
+    local function logoOn(parent)
+        if logo then
+            round(make("ImageLabel", parent, { Size = UDim2.fromScale(1, 1),
+                BackgroundTransparency = 1, Image = logo }), 12)
+        else
+            make("TextLabel", parent, { Size = UDim2.fromScale(1, 1),
+                BackgroundTransparency = 1, Font = Enum.Font.GothamBlack,
+                TextScaled = true, TextColor3 = white, Text = "V" })
+        end
+    end
+
+    ---------------- หน้าโหลด: ลูกกลิ้ง + ชื่อค่าย ----------------
+    do
+        local splash = make("Frame", gui, { Size = UDim2.fromScale(1, 1), ZIndex = 10,
+            BackgroundColor3 = rgb(6, 6, 12), BorderSizePixel = 0 })
+        local box = make("Frame", splash, { AnchorPoint = Vector2.new(0.5, 0.5),
+            Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(300, 170),
+            BackgroundTransparency = 1 })
+        local name = text(box, 0, 20, 300, 40, 32, purple, BRAND)
+        name.TextTransparency = 1
+        TweenService:Create(name, TweenInfo.new(1), { TextTransparency = 0 }):Play()
+
+        local track = frame(box, 20, 120, 260, 8, offColor, 4)
+        local fill = frame(track, 0, 0, 0, 8, purple, 4)
+        local ball = frame(box, 8, 80, 36, 36, cyan, 18)
+        frame(ball, 15, 3, 6, 30, dark, 3)
+        local loading = text(box, 0, 138, 300, 20, 13, gray, "กำลังโหลด...")
+
+        local info = TweenInfo.new(2.4, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut)
+        TweenService:Create(ball, info,
+            { Position = UDim2.fromOffset(256, 80), Rotation = 900 }):Play()
+        TweenService:Create(fill, info, { Size = UDim2.fromOffset(260, 8) }):Play()
+        task.wait(2.5)
+        loading.Text = "พร้อมแล้ว!"
+        task.wait(0.4)
+        splash:Destroy()
+    end
+
+    ---------------- หน้าต่างหลัก ----------------
+    local bg = make("Frame", gui, { Size = UDim2.fromScale(1, 1),
+        BackgroundColor3 = rgb(6, 6, 12), BorderSizePixel = 0 })
+    local window = round(make("Frame", gui, { AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(600, 400),
+        BackgroundColor3 = panelColor, BorderSizePixel = 0 }), 16)
+    local scale = make("UIScale", window, {})
+    local stroke = make("UIStroke", window, { Thickness = 2, Color = white })
+    local grad = make("UIGradient", stroke, { Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, purple), ColorSequenceKeypoint.new(0.5, cyan),
+        ColorSequenceKeypoint.new(1, purple) }) })
+    TweenService:Create(grad, TweenInfo.new(4, Enum.EasingStyle.Linear,
+        Enum.EasingDirection.InOut, -1), { Rotation = 360 }):Play()
+
+    logoOn(frame(window, 12, 8, 40, 40, onColor, 12))
+    text(window, 60, 8, 220, 22, 20, purple, BRAND).TextXAlignment = Enum.TextXAlignment.Left
+    local state = text(window, 60, 31, 290, 18, 12, cyan, status)
+    state.TextXAlignment = Enum.TextXAlignment.Left
+
+    -- มาสคอต
+    local pet = make("Frame", window, { Position = UDim2.fromOffset(356, 12),
+        Size = UDim2.fromOffset(40, 36), BackgroundTransparency = 1 })
+    frame(pet, 2, 2, 36, 32, purple, 14)
+    local eyes = { frame(pet, 11, 11, 5, 9, dark, 3), frame(pet, 24, 11, 5, 9, dark, 3) }
+    TweenService:Create(pet, TweenInfo.new(1.2, Enum.EasingStyle.Sine,
+        Enum.EasingDirection.InOut, -1, true), { Position = UDim2.fromOffset(356, 6) }):Play()
+
+    local function page()
+        return make("Frame", window, { Position = UDim2.fromOffset(0, 56),
+            Size = UDim2.fromOffset(600, 344), BackgroundTransparency = 1 })
+    end
+    local home, settings = page(), page()
+    local tabHome = button(window, 406, 12, 90, 32, "หน้าหลัก")
+    local tabSet = button(window, 500, 12, 88, 32, "ตั้งค่า")
+    local function show(target)
+        home.Visible = target == home
+        settings.Visible = target == settings
+        tabHome.BackgroundColor3 = home.Visible and onColor or offColor
+        tabSet.BackgroundColor3 = settings.Visible and onColor or offColor
+    end
+    tabHome.MouseButton1Click:Connect(function() show(home) end)
+    tabSet.MouseButton1Click:Connect(function() show(settings) end)
+    show(home)
+
+    -- แถวสถิติ
+    local function stat(i, title, color)
+        local c = frame(home, 12 + (i - 1) * 97, 0, 91, 58, cardColor)
+        text(c, 2, 6, 87, 14, 10, gray, title)
+        local v = text(c, 2, 24, 87, 28, 16, color, "...")
+        v.TextScaled = true
+        make("UITextSizeConstraint", v, { MaxTextSize = 19 })
+        return v
+    end
+    local gemText = stat(1, "เพชรทั้งหมด", cyan)
+    local gainText = stat(2, "ได้เพิ่ม", rgb(110, 240, 150))
+    local rateText = stat(3, "เพชร/ชม.", rgb(255, 210, 90))
+    local waveText = stat(4, "เวฟ", white)
+    local roundText = stat(5, "รอบ", white)
+    local timeText = stat(6, "เวลาฟาร์ม", white)
+
+    -- ตัวละคร 6 ช่อง
+    local slots = {}
+    for i = 1, 6 do
+        local key = tostring(i)
+        local c = frame(home, 12 + (i - 1) * 97, 66, 91, 268, cardColor)
+        text(c, 0, 4, 91, 16, 11, gray, "ช่อง " .. i)
+        local view = make("ViewportFrame", c, { Position = UDim2.fromOffset(4, 22),
+            Size = UDim2.fromOffset(83, 108), BackgroundColor3 = panelColor,
+            BorderSizePixel = 0, Ambient = rgb(200, 200, 200) })
+        round(view, 8)
+        local s = { view = view }
+        s.name = text(c, 4, 134, 83, 16, 10, white, "ยังไม่วาง")
+        s.level = text(c, 4, 152, 83, 16, 12, cyan, "-")
+        s.placed = text(c, 4, 170, 83, 16, 11, gray, "")
+
+        local farm = button(c, 6, 192, 79, 28, "ตัวเงิน")
+        local function drawFarm()
+            farm.BackgroundColor3 = cfg.farm[key] and rgb(190, 140, 30) or offColor
+        end
+        farm.MouseButton1Click:Connect(function()
+            cfg.farm[key] = not cfg.farm[key]
+            saveCfg()
+            drawFarm()
+        end)
+        drawFarm()
+
+        text(c, 0, 224, 91, 12, 10, gray, "จำนวนวาง")
+        local minus = button(c, 6, 238, 24, 24, "-")
+        local count = text(c, 30, 238, 31, 24, 16, white, tostring(maxFor(i)))
+        local plus = button(c, 61, 238, 24, 24, "+")
+        local function change(step)
+            cfg.max[key] = math.clamp(maxFor(i) + step, 0, 10)
+            count.Text = tostring(cfg.max[key])
+            saveCfg()
+        end
+        minus.MouseButton1Click:Connect(function() change(-1) end)
+        plus.MouseButton1Click:Connect(function() change(1) end)
+        slots[i] = s
+    end
+
+    local function setPicture(s, model)
+        s.view:ClearAllChildren()
+        round(s.view, 8)
+        s.model = model
+        if not model then return end
+        pcall(function()
+            local old = model.Archivable
+            model.Archivable = true
+            local copy = model:Clone()
+            model.Archivable = old
+            for _, d in ipairs(copy:GetDescendants()) do
+                if d:IsA("LuaSourceContainer") then d:Destroy() end
+            end
+            copy.Parent = make("WorldModel", s.view, {})
+            local cf, size = copy:GetBoundingBox()
+            local root = copy:FindFirstChild("HumanoidRootPart")
+            local front = root and root.CFrame.LookVector or cf.LookVector
+            local camera = make("Camera", s.view, { FieldOfView = 35 })
+            local dist = math.max(size.X, size.Y, size.Z) * 1.8
+            camera.CFrame = CFrame.lookAt(cf.Position + front * dist, cf.Position)
+            s.view.CurrentCamera = camera
+        end)
+    end
+
+    local function refreshSlots()
+        local first, count, level = {}, {}, {}
+        for _, m in ipairs(units(true)) do
+            local i = slotUnits[m]
+            if i then
+                first[i] = first[i] or m
+                count[i] = (count[i] or 0) + 1
+                level[i] = math.max(level[i] or 0, tonumber(statValue(m, "upgrade")) or 0)
+            end
+        end
+        for i, s in ipairs(slots) do
+            local m = first[i]
+            if s.model ~= m then setPicture(s, m) end
+            s.name.Text = m and tostring(statValue(m, "id") or m.Name) or "ยังไม่วาง"
+            s.level.Text = m and ("อัป " .. level[i] .. " ขั้น") or "-"
+            s.placed.Text = "วาง " .. (count[i] or 0) .. "/" .. maxFor(i)
+        end
+    end
+---------------- หน้าตั้งค่า ----------------
+    local toggles = { { "join", "เข้าด่าน" }, { "start", "Auto Start" },
+        { "place", "วางตัว" }, { "upgrade", "อัปเกรด" }, { "leave", "ออกเวฟ 6" },
+        { "replay", "Auto Replay" }, { "dark", "จอมืด" } }
+    local apply
+    for i, t in ipairs(toggles) do
+        local key, caption = t[1], t[2]
+        local col, row = (i - 1) % 3, (i - 1) // 3
+        local b = button(settings, 12 + col * 196, 4 + row * 48, 184, 40, "")
+        local function draw()
+            b.Text = caption .. ": " .. (cfg[key] and "เปิด" or "ปิด")
+            b.BackgroundColor3 = cfg[key] and onColor or offColor
+        end
+        b.MouseButton1Click:Connect(function()
+            cfg[key] = not cfg[key]
+            saveCfg()
+            draw()
+            apply()
+        end)
+        draw()
+    end
+
+    text(settings, 12, 156, 200, 20, 13, purple, "Discord Webhook")
+        .TextXAlignment = Enum.TextXAlignment.Left
+    local input = round(make("TextBox", settings, { Position = UDim2.fromOffset(12, 180),
+        Size = UDim2.fromOffset(380, 36), BackgroundColor3 = cardColor,
+        BorderSizePixel = 0, Font = Enum.Font.Gotham, TextSize = 12, TextColor3 = white,
+        ClearTextOnFocus = false, ClipsDescendants = true, Text = "" }), 8)
+    local test = button(settings, 400, 180, 100, 36, "ทดสอบ")
+    local remove = button(settings, 508, 180, 80, 36, "ลบ")
+    local note = text(settings, 12, 222, 576, 20, 12, gray, "")
+    -- ไม่โชว์ลิงก์ที่บันทึกแล้ว กันหลุดตอนแคปหน้าจอ
+    local function drawHook()
+        input.PlaceholderText = hookUrl() and "ตั้งค่าแล้ว (วางลิงก์ใหม่เพื่อเปลี่ยน)"
+            or "วางลิงก์ webhook ที่นี่"
+    end
+    input.FocusLost:Connect(function()
+        local value = input.Text:gsub("%s", "")
+        if value == "" then return end
+        if value:sub(1, 8) == "https://" and value:find("/api/webhooks/", 1, true) then
+            cfg.webhook = value
+            saveCfg()
+            note.Text = "บันทึกแล้ว"
+        else
+            note.Text = "ลิงก์ไม่ถูกต้อง"
+        end
+        input.Text = ""
+        drawHook()
+    end)
+    test.MouseButton1Click:Connect(function()
+        note.Text = "กำลังส่ง..."
+        local ok = post({ content = "✅ " .. BRAND .. " เชื่อมต่อ webhook สำเร็จ" })
+        note.Text = ok and "ส่งสำเร็จ" or "ส่งไม่สำเร็จ ตรวจลิงก์อีกครั้ง"
+    end)
+    remove.MouseButton1Click:Connect(function()
+        cfg.webhook = ""
+        saveCfg()
+        note.Text = "ลบลิงก์ที่บันทึกแล้ว"
+        drawHook()
+    end)
+    drawHook()
+
+    ---------------- ปุ่มโลโก้ เปิด/ปิด UI ----------------
+    local toggle = round(make("TextButton", gui, { Position = UDim2.new(0, 8, 0, 8),
+        Size = UDim2.fromOffset(48, 48), BackgroundColor3 = onColor,
+        BorderSizePixel = 0, Text = "", Active = true, Draggable = true }), 14)
+    logoOn(toggle)
+
+    apply = function()
+        bg.Visible = window.Visible and cfg.dark
+        pcall(function() RunService:Set3dRenderingEnabled(not bg.Visible) end)
+    end
+    toggle.MouseButton1Click:Connect(function()
+        window.Visible = not window.Visible
+        apply()
+    end)
+    apply()
+
+    local tick = 0
+    while gui.Parent do
+        local view = workspace.CurrentCamera.ViewportSize
+        scale.Scale = math.min(view.X / 620, view.Y / 440, 1.4)
+        local g = gems()
+        if g then
+            session.startGems = session.startGems or g
+            local gain = g - session.startGems
+            local sec = math.max(os.time() - session.since, 1)
+            gemText.Text = comma(g)
+            gainText.Text = (gain >= 0 and "+" or "") .. comma(gain)
+            rateText.Text = sec >= 60 and comma(gain * 3600 / sec) or "..."
+            timeText.Text = string.format("%d:%02d:%02d",
+                math.floor(sec / 3600), math.floor(sec / 60) % 60, sec % 60)
+            session.last = os.time()
+            writeJson(SES_FILE, session)
+        end
+        waveText.Text = inLobby() and "ล็อบบี้" or tostring(wave())
+        roundText.Text = tostring(session.rounds)
+        state.Text = status
+        if window.Visible and home.Visible then refreshSlots() end
+        tick += 1
+        if tick % 4 == 0 then
+            for _, e in ipairs(eyes) do e.Size = UDim2.fromOffset(5, 2) end
+            task.wait(0.15)
+            for _, e in ipairs(eyes) do e.Size = UDim2.fromOffset(5, 9) end
+        end
+        task.wait(1)
+    end
+end)
+---------------- ฟาร์ม ----------------
+local function leave()
+    status = "กำลังกลับล็อบบี้"
+    call("teleport_back_to_lobby"); task.wait(10)
+    pcall(function() TP:Teleport(LOBBY_ID, LP) end); task.wait(15)
 end
 
----------------- ฟาร์ม ----------------
+local function isFree(pos)
+    for _, u in ipairs(units(true)) do
+        local root = u:FindFirstChild("HumanoidRootPart")
+        if root then
+            local d = root.Position - pos
+            if Vector3.new(d.X, 0, d.Z).Magnitude < 2.5 then return false end
+        end
+    end
+    return true
+end
+
+local function hasFarm()
+    for _, on in pairs(cfg.farm) do
+        if on then return true end
+    end
+    return false
+end
+
 task.spawn(function()
     task.wait(8)
     if inLobby() then
         local i = 0
         while inLobby() do
-            i = i % 4 + 1
-            local lobby = "_lobbytemplategreen" .. i
-            call("request_join_lobby", lobby); task.wait(2)
-            call("request_lock_level", lobby, LEVEL, true, DIFF); task.wait(2)
-            call("request_start_game", lobby); task.wait(22)
+            if cfg.join then
+                status = "กำลังเข้าด่าน"
+                i = i % 4 + 1
+                local lobby = "_lobbytemplategreen" .. i
+                call("request_join_lobby", lobby); task.wait(2)
+                call("request_lock_level", lobby, LEVEL, true, DIFF); task.wait(2)
+                call("request_start_game", lobby); task.wait(22)
+            else
+                status = "ปิดเข้าด่านอัตโนมัติอยู่"
+                task.wait(2)
+            end
         end
-    else
-        local units, places, n = equipped(), spots(), 0
-        while true do
-            if wave() == 0 then call("vote_start") end
-            if wave() > 0 then
-                if #units == 0 then units = equipped() end
-                if #places == 0 then places = spots() end
-                if #units > 0 and #places > 0 then
-                    for _ = 1, 6 do
-                        n = n + 1
-                        call("spawn_unit", units[(n - 1) % #units + 1],
-                            CFrame.new(places[(n - 1) % #places + 1]))
-                        task.wait(0.3)
-                    end
+        return
+    end
+
+    session.rounds += 1
+    writeJson(SES_FILE, session)
+
+    local team, lanes, spots, farmSpots = {}, getLanes(), {}, {}
+    local placed, fails, farmUnits = {}, {}, {}
+    local oriented, turn, lastFarmPos = false, 0, nil
+    local lastWave, lastChange, lastScan, lastSkip = -1, os.clock(), -30, 0
+    local lastPlaced = os.clock()
+
+    local function nextUnit()
+        local best, bestScore
+        for _, u in ipairs(team) do
+            local n = placed[u.slot] or 0
+            if n < maxFor(u.slot) then
+                local score = n * 100 + (cfg.farm[tostring(u.slot)] and 0 or 10)
+                    + (fails[u.slot] or 0)
+                if not bestScore or score < bestScore then best, bestScore = u, score end
+            end
+        end
+        return best
+    end
+
+    local function tryPlace(u)
+        local isFarm = cfg.farm[tostring(u.slot)]
+        local free = {}
+        for _, pos in ipairs(isFarm and farmSpots or spots) do
+            if isFree(pos) then table.insert(free, pos) end
+            if not isFarm and #free >= 12 then break end
+        end
+        if #free == 0 then
+            warn("[Viozxy] ไม่มีจุดว่างสำหรับช่อง " .. u.slot)
+            return
+        end
+        local tries = fails[u.slot] or 0
+        local pos
+        if isFarm then
+            if lastFarmPos then
+                table.sort(free, function(a, b)
+                    return (a - lastFarmPos).Magnitude < (b - lastFarmPos).Magnitude
+                end)
+            end
+            pos = free[math.floor(tries / 2) % #free + 1]
+        else
+            turn += 1
+            pos = free[math.floor(turn / 2) % #free + 1]
+        end
+        local before = {}
+        for _, m in ipairs(units(true)) do before[m] = true end
+        call("spawn_unit", u.id, CFrame.new(pos))
+        task.wait(0.6)
+        for _, m in ipairs(units(true)) do
+            if not before[m] then
+                placed[u.slot] = (placed[u.slot] or 0) + 1
+                slotUnits[m] = u.slot
+                fails[u.slot] = 0
+                lastPlaced = os.clock()
+                if isFarm then
+                    farmUnits[m] = true
+                    lastFarmPos = pos
+                end
+                return
+            end
+        end
+        fails[u.slot] = tries + 1
+        if (tries + 1) % 6 == 0 then
+            warn("[Viozxy] ช่อง " .. u.slot .. " วางไม่ติด " .. (tries + 1) .. " ครั้ง")
+        end
+    end
+
+    local function everySlotPlaced()
+        for _, u in ipairs(team) do
+            if maxFor(u.slot) > 0 and (placed[u.slot] or 0) == 0 then return false end
+        end
+        return #team > 0
+    end
+
+    while true do
+        local w = wave()
+        if w < lastWave then -- เริ่มรอบใหม่ (หลัง Replay)
+            table.clear(placed)
+            table.clear(fails)
+            table.clear(farmUnits)
+            table.clear(slotUnits)
+            lastFarmPos, turn, lastPlaced = nil, 0, os.clock()
+            session.rounds += 1
+            writeJson(SES_FILE, session)
+        end
+        if w ~= lastWave then lastWave, lastChange = w, os.clock() end
+        if cfg.leave and (w >= LEAVE_WAVE or os.clock() - lastChange > 300) then
+            leave()
+        elseif w == 0 then
+            status = "รอเริ่มด่าน"
+            if cfg.start then call("vote_start") end
+            lastPlaced = os.clock()
+        else
+            if cfg.start and os.clock() - lastSkip > 5 then
+                lastSkip = os.clock()
+                call("vote_wave_skip")
+            end
+            if #lanes == 0 then lanes = getLanes() end
+            if not oriented then
+                local enemy = units(false)[1]
+                local root = enemy and enemy:FindFirstChild("HumanoidRootPart")
+                if root and #lanes > 0 then
+                    if w == 1 then orient(lanes, root.Position) end
+                    oriented = true
+                elseif w >= 2 and #lanes > 0 then
+                    warn("[Viozxy] หามอนไม่เจอ ใช้ทิศทางเริ่มต้นของเลน")
+                    oriented = true
                 end
             end
-            local folder = workspace:FindFirstChild("_UNITS")
-            for _, u in ipairs(folder and folder:GetChildren() or {}) do
-                local s = u:FindFirstChild("_stats")
-                local p = s and s:FindFirstChild("player")
-                if p and p.Value == LP then call("upgrade_unit_ingame", u); task.wait(0.2) end
+            if oriented then
+                if #spots == 0 then spots = buildSpots(lanes) end
+                if #farmSpots == 0 then farmSpots = buildFarmSpots(lanes) end
+                if #team == 0 and os.clock() - lastScan > 20 then
+                    team, lastScan = equipped(), os.clock()
+                end
             end
-            if wave() >= LEAVE_WAVE then
-                call("teleport_back_to_lobby"); task.wait(10)
-                pcall(function() TP:Teleport(LOBBY_ID, LP) end); task.wait(15)
+
+            local pending = oriented and nextUnit()
+            if cfg.place and pending then
+                local hint = ""
+                if cfg.farm[tostring(pending.slot)] then
+                    hint = " (ตัวเงิน)"
+                elseif not hasFarm() then
+                    hint = " | ยังไม่ได้เลือกตัวเงิน!"
+                end
+                status = "กำลังวางตัวช่อง " .. pending.slot .. hint
+                tryPlace(pending)
             end
-            task.wait(1)
+
+            local stalled = os.clock() - lastPlaced
+            local ready = not cfg.place or (oriented and #team > 0 and not pending)
+                or (everySlotPlaced() and stalled > 40) or stalled > 90
+            if cfg.upgrade and ready then
+                status = "กำลังอัปเกรด"
+                local list = units(true)
+                table.sort(list, function(a, b)
+                    return (farmUnits[a] and 1 or 0) > (farmUnits[b] and 1 or 0)
+                end)
+                for _, m in ipairs(list) do
+                    if cfg.leave and wave() >= LEAVE_WAVE then break end
+                    call("upgrade_unit_ingame", m); task.wait(0.3)
+                end
+            end
+        end
+        task.wait(1)
+    end
+end)
+---------------- Auto Replay ----------------
+task.spawn(function()
+    while true do
+        local data = workspace:FindFirstChild("_DATA")
+        local done = data and data:FindFirstChild("GameFinished")
+        if cfg.replay and not inLobby() and done and done.Value then
+            status = "เกมจบ กำลังโหวต Replay"
+            call("set_game_finished_vote", "replay")
+            task.wait(8)
+        end
+        task.wait(2)
+    end
+end)
+
+---------------- กันค้าง: อยู่ในด่านครบเวลา ให้รีจอย ----------------
+task.spawn(function()
+    task.wait(10)
+    if inLobby() then return end
+    local started = os.clock()
+    while true do
+        if wave() == 0 then started = os.clock() end
+        if cfg.leave and os.clock() - started >= REJOIN_AFTER then
+            status = "ครบเวลาแล้ว กำลังรีจอย"
+            warn("[Viozxy] อยู่ในด่านเกินเวลา กำลังรีจอย")
+            leave()
+        else
+            task.wait(5)
         end
     end
 end)
 
----------------- Webhook (ทำงานเมื่อใส่ลิงก์เท่านั้น) ----------------
+---------------- แจ้งเตือน: ค้างในล็อบบี้ ----------------
 task.spawn(function()
-    local URL = getgenv().WEBHOOK
-    local req = request or http_request
-    if not URL or URL == "" or not req then return end
+    task.wait(10)
+    if not inLobby() then return end
+    task.wait(120)
+    if inLobby() and cfg.join then
+        post({ content = "⚠️ ค้างในล็อบบี้เกิน 2 นาที เข้ามาเช็กหน่อย" })
+    end
+end)
+
+---------------- รายงานผลทาง Webhook ----------------
+task.spawn(function()
     local FILE = "viozxy_hook_" .. LP.UserId .. ".json"
     local TOTAL = "viozxy_total_" .. LP.UserId .. ".json"
 
-    local function load(path)
-        local ok, data = pcall(function() return Http:JSONDecode(readfile(path)) end)
-        return ok and type(data) == "table" and data or {}
-    end
-    local function store(path, data)
-        pcall(function() writefile(path, Http:JSONEncode(data)) end)
-    end
-    local function stats()
-        local out = {}
-        local s = LP:FindFirstChild("_stats")
-        for _, v in ipairs(s and s:GetChildren() or {}) do
-            if v:IsA("ValueBase") and type(v.Value) == "number" then out[v.Name] = v.Value end
-        end
-        return out
-    end
     local function field(name, value)
         return { name = name, value = "**" .. value .. "**", inline = true }
     end
@@ -207,65 +818,52 @@ task.spawn(function()
     local t0 = os.clock()
     while not gems() and os.clock() - t0 < 30 do task.wait(1) end
 
-    if inLobby() then
-        local run = load(FILE)
-        if not run.start then return end
-        task.wait(2)
-        local now = gems()
-        local gain = now and run.gems and now - run.gems
-        local sec = (run.finish or os.time()) - run.start
-
-        local total = load(TOTAL)
-        if not total.since or os.time() - (total.last or 0) > 900 then
-            total = { since = run.start, rounds = 0, gems = 0 }
-        end
-        total.rounds = total.rounds + 1
-        total.gems = total.gems + (gain or 0)
-        total.last = os.time()
-        store(TOTAL, total)
-        local perHour = total.gems * 3600 / math.max(os.time() - total.since, 1)
-
-        local items = {}
-        local old = run.stats or {}
-        for name, value in pairs(stats()) do
-            local diff = value - (old[name] or value)
-            if diff > 0 and name ~= "gem_amount" then
-                local label = name == "gold_amount" and "🪙 ทอง" or name
-                table.insert(items, label .. "  +" .. comma(diff))
-            end
-        end
-
-        pcall(req, { Url = URL, Method = "POST",
-            Headers = { ["Content-Type"] = "application/json" },
-            Body = Http:JSONEncode({ username = "Viozxykaitun", embeds = { {
-                title = "⚔️ Viozxykaitun | จบรอบแล้ว!",
-                description = "👤 ||" .. LP.Name .. "||  •  🗺️ ไททัน Infinite",
-                color = 11106559,
-                fields = {
-                    field("💎 เพชรรอบนี้", "+" .. comma(gain)),
-                    field("🏦 เพชรทั้งหมด", comma(now)),
-                    field("🌊 เวฟ", tostring(run.wave or "?")),
-                    field("⏱️ เวลา", string.format("%d:%02d", math.floor(sec / 60), sec % 60)),
-                    field("🔁 รอบที่", comma(total.rounds)),
-                    field("📈 เพชรต่อชั่วโมง", "~" .. comma(perHour)),
-                    { name = "🎁 ของอื่นที่ได้เพิ่ม",
-                      value = #items > 0 and table.concat(items, "\n"):sub(1, 1000) or "-" },
-                },
-                thumbnail = { url = IMG .. "logo.png" },
-                image = { url = IMG .. "banner.gif" },
-                footer = { text = "Viozxykaitun • สะสม " .. comma(total.gems) .. " เพชร" },
-                timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ"),
-            } } }) })
-        store(FILE, {})
-    else
-        local run = { start = os.time(), gems = gems(), stats = stats(), wave = 0 }
-        store(FILE, run)
+    if not inLobby() then
+        local run = { start = os.time(), gems = gems(), wave = 0 }
         while true do
-            if wave() ~= run.wave then
-                run.wave, run.finish = wave(), os.time()
-                store(FILE, run)
-            end
-            task.wait(0.5)
+            run.wave, run.finish = wave(), os.time()
+            writeJson(FILE, run)
+            task.wait(2)
         end
+    end
+
+    local run = readJson(FILE)
+    if not run.start or not hookUrl() then return end
+    task.wait(2)
+    local now = gems()
+    local gain = now and run.gems and now - run.gems
+    local sec = (run.finish or os.time()) - run.start
+
+    local total = readJson(TOTAL)
+    if not total.since or os.time() - (total.last or 0) > 900 then
+        total = { since = run.start, rounds = 0, gems = 0 }
+    end
+    total.rounds += 1
+    total.gems += gain or 0
+    total.last = os.time()
+    writeJson(TOTAL, total)
+    local perHour = total.gems * 3600 / math.max(os.time() - total.since, 1)
+
+    local payload = { username = BRAND, embeds = { {
+        title = "⚔️ " .. BRAND .. " | จบรอบแล้ว!",
+        description = "👤 ||" .. LP.Name .. "||  •  🗺️ ไททัน Infinite",
+        color = 11106559,
+        fields = {
+            field("💎 เพชรรอบนี้", "+" .. comma(gain)),
+            field("🏦 เพชรทั้งหมด", comma(now)),
+            field("🌊 เวฟ", tostring(run.wave or "?")),
+            field("⏱️ เวลา", string.format("%d:%02d", math.floor(sec / 60), sec % 60)),
+            field("🔁 รอบที่", comma(total.rounds)),
+            field("📈 เพชรต่อชั่วโมง", "~" .. comma(perHour)),
+        },
+        thumbnail = { url = IMG .. "logo.png" },
+        image = { url = IMG .. "banner.gif" },
+        footer = { text = BRAND .. " • สะสม " .. comma(total.gems) .. " เพชร" },
+        timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+    } } }
+
+    for _ = 1, 3 do
+        if post(payload) then writeJson(FILE, {}); break end
+        task.wait(5)
     end
 end)
